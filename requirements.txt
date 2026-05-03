@@ -1,0 +1,22 @@
+# LLM Tutorial Requirements
+# ========================
+
+# Core dependencies
+torch>=2.0.0
+tiktoken>=0.5.0
+numpy>=1.24.0
+tqdm>=4.65.0
+requests>=2.31.0
+
+# Optional but recommended
+tensorboard>=2.13.0
+wandb>=0.15.0
+matplotlib>=3.7.0
+
+# Data processing
+datasets>=2.14.0
+transformers>=4.30.0
+
+# Development
+jupyter>=1.0.0
+ipython>=8.12.0

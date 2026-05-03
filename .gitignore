@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+dist/
+build/
+
+# PyTorch
+*.pt
+*.pth
+checkpoints/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# IDE / Tools
+.DS_Store
+.ruff_cache/
+.pytest_cache/
+.sisyphus/
+.vscode/
+
+# AI Reports (internal)
+AI_Reports/
+
+# Large data files
+data/tinystories/
+data/processed/
+
+# Environment
+.env
+.venv/
+venv/

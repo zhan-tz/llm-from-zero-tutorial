@@ -1,0 +1,233 @@
+"""
+Engram Model
+============
+
+Engram language model with conditional memory through N-gram hashing.
+"""
+
+import torch
+import torch.nn as nn
+from typing import Optional, Tuple
+
+from src.shared.engram_config import (
+    EngramConfig,
+    Engram_0_1BConfig,
+    estimate_engram_params,
+)
+from src.shared.engram import EngramBlock
+from src.shared.rmsnorm import RMSNorm
+
+
+class Engram(nn.Module):
+    """
+    Engram Language Model.
+
+    Architecture:
+        Input tokens → Token Embeddings → N × EngramBlock → RMSNorm → LM Head → Logits
+
+    Key features:
+        - Engram memory blocks in specified layers (default: layers 2 and 5)
+        - Standard LLaMA blocks in other layers
+        - Conditional memory via N-gram hashing
+        - Context-aware gating
+        - Weight tying (lm_head shares weights with wte)
+
+    Args:
+        config: Engram configuration
+    """
+
+    def __init__(self, config: EngramConfig):
+        """Initialize Engram model.
+
+        Args:
+            config: EngramConfig instance with model hyperparameters
+        """
+        super().__init__()
+        self.config = config
+
+        # Token embeddings
+        self.wte = nn.Embedding(config.vocab_size, config.n_embd)
+
+        # Transformer blocks
+        # Use EngramBlock for layers in engram_layer_ids
+        # Use standard LLaMA blocks for other layers
+        self.blocks = nn.ModuleList()
+        for layer_idx in range(config.n_layer):
+            if layer_idx in config.engram_layer_ids:
+                # Engram layer with conditional memory
+                block = EngramBlock(config, layer_idx)
+            else:
+                # Standard LLaMA block
+                block = self._create_standard_block(config)
+            self.blocks.append(block)
+
+        # Final RMSNorm
+        self.ln_f = RMSNorm(config.n_embd, epsilon=config.norm_eps)
+
+        # Language modeling head
+        self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
+
+        # Weight tying: lm_head shares weights with wte
+        self.lm_head.weight = self.wte.weight
+
+        # Dropout
+        self.drop = nn.Dropout(config.dropout)
+
+        # Initialize weights
+        self.apply(self._init_weights)
+
+    def _create_standard_block(self, config: EngramConfig) -> nn.Module:
+        """Create a standard LLaMA block (no Engram)."""
+        from src.shared.block import CausalSelfAttention
+        from src.shared.mlp import MLP
+        from src.shared.swiglu import SwiGLU
+
+        return nn.ModuleDict(
+            {
+                "ln1": RMSNorm(config.n_embd, epsilon=config.norm_eps),
+                "attn": CausalSelfAttention(
+                    config.n_embd, config.n_head, config.dropout
+                ),
+                "ln2": RMSNorm(config.n_embd, epsilon=config.norm_eps),
+                "mlp": SwiGLU(config),
+            }
+        )
+
+    def _init_weights(self, module):
+        """Initialize weights using standard transformer initialization."""
+        if isinstance(module, nn.Linear):
+            torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            if module.bias is not None:
+                torch.nn.init.zeros_(module.bias)
+        elif isinstance(module, nn.Embedding):
+            torch.nn.init.normal_(module.weight, mean=0.0, std=0.02)
+        elif isinstance(module, nn.ModuleDict):
+            for sub_module in module.values():
+                self._init_weights(sub_module)
+
+    def forward(
+        self,
+        idx: torch.Tensor,
+        targets: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """
+        Forward pass.
+
+        Args:
+            idx: Input token IDs, shape (batch, seq_len)
+            targets: Target token IDs for loss (optional), shape (batch, seq_len)
+
+        Returns:
+            logits: Output logits, shape (batch, seq_len, vocab_size)
+            loss: Cross-entropy loss if targets provided, else None
+        """
+        batch_size, seq_len = idx.size()
+
+        # Ensure sequence doesn't exceed block size
+        if seq_len > self.config.block_size:
+            raise ValueError(
+                f"Sequence length {seq_len} exceeds block size {self.config.block_size}"
+            )
+
+        # Get token embeddings (no position embeddings needed)
+        x = self.wte(idx)  # (batch, seq_len, n_embd)
+
+        # Apply dropout
+        x = self.drop(x)
+
+        # Pass through transformer blocks
+        for block in self.blocks:
+            if isinstance(block, EngramBlock):
+                # Engram block: needs input_ids for hashing
+                x = block(x, idx)
+            else:
+                # Standard block: LLaMA components
+                x = block(x)
+
+        # Final RMSNorm
+        x = self.ln_f(x)
+
+        # Project to vocabulary
+        logits = self.lm_head(x)  # (batch, seq_len, vocab_size)
+
+        # Compute loss if targets provided
+        loss = None
+        if targets is not None:
+            loss = nn.functional.cross_entropy(
+                logits.reshape(-1, logits.size(-1)),
+                targets.reshape(-1),
+                ignore_index=-1,
+            )
+
+        return logits, loss
+
+    @torch.no_grad()
+    def generate(
+        self,
+        idx: torch.Tensor,
+        max_new_tokens: int = 100,
+        temperature: float = 1.0,
+        top_k: int = 40,
+    ) -> torch.Tensor:
+        """
+        Generate tokens autoregressively.
+
+        Args:
+            idx: Initial token IDs, shape (batch, seq_len)
+            max_new_tokens: Maximum number of tokens to generate
+            temperature: Sampling temperature (higher = more random)
+            top_k: Keep only top-k tokens for sampling
+
+        Returns:
+            Generated token IDs, shape (batch, seq_len + max_new_tokens)
+        """
+        batch_size, seq_len = idx.size()
+
+        for _ in range(max_new_tokens):
+            # Forward pass
+            logits, _ = self(idx)
+
+            # Get logits for last position
+            logits = logits[:, -1, :]  # (batch, vocab_size)
+
+            # Apply temperature scaling
+            if temperature > 0:
+                logits = logits / temperature
+
+            # Top-k filtering
+            if top_k < logits.size(-1):
+                top_k_values, top_k_indices = torch.topk(logits, top_k)
+                # Create full logits with -inf for non-top-k
+                full_logits = torch.full_like(logits, float("-inf"))
+                full_logits.scatter_(1, top_k_indices, top_k_values)
+                logits = full_logits
+
+            # Sample
+            probs = torch.softmax(logits, dim=-1)
+            next_token = torch.multinomial(probs, num_samples=1)
+
+            # Append
+            idx = torch.cat([idx, next_token], dim=1)
+
+        return idx
+
+
+def create_engram_0_1b() -> Engram:
+    """Create Engram 0.1B model configuration and instance.
+
+    Returns:
+        Engram model with ~42M parameters
+
+    Breakdown:
+        - Base LLaMA (6 layers): ~21.7M
+        - Engram tables (2 layers): 2 * 2 * 8 * 10000 * 64 ≈ 20.5M
+        - Total: ~42M
+    """
+    config = Engram_0_1BConfig()
+    model = Engram(config)
+
+    # Print parameter count
+    total_params = estimate_engram_params(config)
+    print(f"Engram-0.1B model: ~{total_params / 1e6:.1f}M parameters")
+
+    return model
